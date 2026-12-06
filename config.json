@@ -1,0 +1,27 @@
+{
+  "_help": "Пустой список = без фильтра. Страны и сервисы можно писать названием или ID/кодом.",
+  "api": {
+    "url": "https://smsmon.onrender.com/api",
+    "token": "",
+    "hours": 24,
+    "timeout": 90
+  },
+  "filters": {
+    "countries": [],
+    "services": [],
+    "min_delivery": 0
+  },
+  "display": {
+    "max_rows": 25,
+    "sort": "reward"
+  },
+  "selected": {
+    "service": "wb",
+    "country": "1",
+    "country_name": "Ukraine"
+  },
+  "numbers": {
+    "url": "https://number-4xqv.onrender.com",
+    "timeout": 60
+  }
+}
