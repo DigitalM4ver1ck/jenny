@@ -66,12 +66,12 @@ def _supports_unicode() -> bool:
 UNICODE = _supports_unicode()
 
 if UNICODE:
-    SYM = {"prompt": "❯", "error": "✖", "dot": "◆", "line": "━", "dash": "—", "sep": "·", "vline": "│", "down": "▼"}
+    SYM = {"prompt": "❯", "error": "✖", "dot": "◆", "line": "━", "dash": "—", "sep": "·", "vline": "│", "down": "▼", "play": "▶"}
     PANEL_BOX = box.ROUNDED
     TABLE_BOX = box.SIMPLE_HEAD
     GLITCH = "░▒▓█▌▐"
 else:
-    SYM = {"prompt": ">", "error": "x", "dot": "*", "line": "-", "dash": "-", "sep": "|", "vline": "|", "down": "v"}
+    SYM = {"prompt": ">", "error": "x", "dot": "*", "line": "-", "dash": "-", "sep": "|", "vline": "|", "down": "v", "play": ">"}
     PANEL_BOX = box.ASCII
     TABLE_BOX = box.ASCII
     GLITCH = "#%&*+"
@@ -93,6 +93,7 @@ DEFAULT_CONFIG: Dict[str, Dict[str, object]] = {
         "service": "",      # код сервиса (пишется из «Актуальных связок»)
         "country": "",      # ID страны
         "country_name": "", # название страны
+        "operator": "",     # оператор (пусто = без оператора)
     },
     "display": {
         "max_rows": 25,     # максимум строк в таблице
@@ -101,6 +102,7 @@ DEFAULT_CONFIG: Dict[str, Dict[str, object]] = {
     "numbers": {
         "url": "https://number-4xqv.onrender.com",  # адрес API номеров
         "timeout": 60,      # таймаут запроса, сек
+        "count": 10,        # сколько номеров заказывать по умолчанию (1–500)
     },
 }
 
@@ -118,10 +120,12 @@ CONFIG_SPEC = {
     ("selected", "service"): "str",
     ("selected", "country"): "str",
     ("selected", "country_name"): "str",
+    ("selected", "operator"): "str",
     ("display", "max_rows"): "int",
     ("display", "sort"): "str",
     ("numbers", "url"): "str",
     ("numbers", "timeout"): "int",
+    ("numbers", "count"): "int",
 }
 
 
@@ -225,6 +229,9 @@ def load_config() -> Tuple[Dict[str, Dict[str, object]], List[str]]:
     if not str(config["numbers"]["url"]).lower().startswith(("http://", "https://")):
         warnings.append(f"{CONFIG_PATH.name}: «numbers.url» должен начинаться с http:// или https://")
         config["numbers"]["url"] = DEFAULT_CONFIG["numbers"]["url"]
+    if not 1 <= int(config["numbers"]["count"]) <= 500:  # type: ignore[call-overload]
+        warnings.append(f"{CONFIG_PATH.name}: «numbers.count» должен быть от 1 до 500, использовано 10")
+        config["numbers"]["count"] = DEFAULT_CONFIG["numbers"]["count"]
 
     return config, warnings
 
@@ -343,6 +350,15 @@ class MenuItem:
     title: str
     action: Callable[[], Optional[bool]]   # вернёт False — паузу «Нажмите Enter» не делаем
     is_exit: bool = False
+
+
+@dataclass
+class ExtraBlock:
+    """Кнопка-блок справа от меню со своей горячей клавишей (в нумерацию меню не входит)."""
+
+    key: str                                # горячая клавиша, например "s"
+    label: str                              # подпись, например "Запуск"
+    action: Callable[[], Optional[bool]]    # вернёт False — паузу «Нажмите Enter» не делаем
 
 
 def print_error(text: str) -> None:
@@ -527,6 +543,8 @@ def settings_rows(cfg: Dict[str, Dict[str, object]]) -> List[Tuple[str, Text]]:
     return [
         ("Сервис", Text(str(cfg["selected"]["service"]) or "не выбран")),
         ("Страна", Text(_selected_country_text(cfg))),
+        ("Оператор", Text(str(cfg["selected"]["operator"]) or "не выбран")),
+        ("Количество", Text(str(cfg["numbers"]["count"]))),
         ("Мин. доставка", Text(f"{min_delivery:g}%" if min_delivery > 0 else "без порога")),
         ("Токен API", token),
     ]
@@ -558,17 +576,70 @@ def render_info_panel(layout: Layout, cfg: Dict[str, Dict[str, object]]) -> None
     console.print(make_panel(content, "ИНФОРМАЦИЯ", COLOR_HOT, layout))
 
 
-def render_menu(menu: List[MenuItem], layout: Layout) -> None:
+SIDE_WIDTH = 18  # ширина боковой кнопки
+
+
+def render_menu(menu: List[MenuItem], layout: Layout, blocks: Optional[List[ExtraBlock]] = None) -> None:
     table = Table.grid(padding=(0, 2))
     table.add_column(justify="right", style=f"bold {COLOR_HOT}")
     table.add_column(style=COLOR_TEXT)
     for number, item in enumerate(menu, start=1):
         table.add_row(f"{number}.", item.title)
     content = Align.center(table) if layout.wide else table
-    console.print(make_panel(content, "ГЛАВНОЕ МЕНЮ", COLOR_SOFT, layout, subtitle="c — очистить экран"))
+    subtitle = f"[{COLOR_DIM}]c — очистить экран[/]"
+
+    def menu_panel(width: int) -> Panel:
+        return Panel(
+            content,
+            title=f"[bold {COLOR_HOT}]ГЛАВНОЕ МЕНЮ[/]",
+            subtitle=subtitle,
+            border_style=COLOR_SOFT,
+            box=PANEL_BOX,
+            style=f"on {COLOR_BG}",
+            padding=(layout.pad_y, 3),
+            width=width,
+        )
+
+    if not blocks:
+        console.print(Align.center(menu_panel(layout.panel_width)))
+        return
+
+    def side_panel(block: ExtraBlock, width: int, height: Optional[int]) -> Panel:
+        label = Text.assemble(
+            (f"{SYM['play']} ", f"bold {COLOR_HOT}"),
+            (block.label, f"bold {COLOR_TEXT}"),
+        )
+        return Panel(
+            Align.center(label, vertical="middle"),
+            subtitle=f"[{COLOR_DIM}]{block.key}[/]",
+            border_style=COLOR_HOT,
+            box=PANEL_BOX,
+            style=f"on {COLOR_BG}",
+            padding=(0, 1),
+            width=width,
+            height=height,
+        )
+
+    block = blocks[0]
+    if layout.wide:
+        # кусок меню справа: две панели одной высоты в один ряд
+        height = len(menu) + 2 * layout.pad_y + 2
+        left_w = layout.panel_width - SIDE_WIDTH - 1
+        row = Table.grid(padding=(0, 1))
+        row.add_column(width=left_w)
+        row.add_column(width=SIDE_WIDTH)
+        left = menu_panel(left_w)
+        left.height = height
+        row.add_row(left, side_panel(block, SIDE_WIDTH, height))
+        console.print(Align.center(row))
+    else:
+        console.print(Align.center(menu_panel(layout.panel_width)))
+        console.print(Align.center(side_panel(block, layout.panel_width, 3)))
 
 
-def render_screen(menu: List[MenuItem], animate: bool = False) -> None:
+def render_screen(
+    menu: List[MenuItem], animate: bool = False, blocks: Optional[List[ExtraBlock]] = None
+) -> None:
     layout = compute_layout()
     cfg, _ = load_config()  # перечитываем при каждой отрисовке
     clear_screen()
@@ -578,7 +649,7 @@ def render_screen(menu: List[MenuItem], animate: bool = False) -> None:
     render_info_panel(layout, cfg)
     _pause(animate)
     console.print()
-    render_menu(menu, layout)
+    render_menu(menu, layout, blocks)
     console.print()
 
 
@@ -602,12 +673,22 @@ def parse_choice(raw: str, menu: List[MenuItem]) -> Optional[MenuItem]:
     return None
 
 
-def run(menu: List[MenuItem]) -> None:
+def parse_block(raw: str, blocks: List[ExtraBlock]) -> Optional[ExtraBlock]:
+    """Отдельный блок по горячей клавише или None."""
+    key = raw.strip().lower()
+    for block in blocks:
+        if key == block.key.lower():
+            return block
+    return None
+
+
+def run(menu: List[MenuItem], blocks: Optional[List[ExtraBlock]] = None) -> None:
+    blocks = blocks or []
     first_run = True
 
     while True:
         try:
-            render_screen(menu, animate=first_run)
+            render_screen(menu, animate=first_run, blocks=blocks)
             first_run = False
             raw = ask_choice()
 
@@ -615,11 +696,20 @@ def run(menu: List[MenuItem]) -> None:
             if raw == "" or raw.lower() in {"c", "clear", "cls"}:
                 continue
 
+            block = parse_block(raw, blocks)
+            if block is not None:
+                console.print()
+                if block.action() is not False:
+                    wait_for_enter()
+                continue
+
             item = parse_choice(raw, menu)
             if item is None:
                 console.print(
                     f"[bold {COLOR_ERR}]{SYM['error']}[/] [{COLOR_TEXT}]Неверный ввод. "
-                    f"Введите число от 1 до {len(menu)}.[/]"
+                    f"Введите число от 1 до {len(menu)}"
+                    + "".join(f" или {b.key.upper()}" for b in blocks)
+                    + ".[/]"
                 )
                 wait_for_enter()
                 continue

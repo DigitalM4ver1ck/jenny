@@ -1,6 +1,7 @@
 """API выдачи номеров: заказ номеров и чтение SMS.
 
 Логин и пароль спрашиваются каждый раз и нигде не сохраняются.
+Полученные номера сохраняются в data/numbers.json (для скрипта).
 """
 from __future__ import annotations
 
@@ -10,13 +11,15 @@ import json
 import time
 import urllib.error
 import urllib.request
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Dict, List, Optional
 from urllib.parse import quote
 
 from rich.markup import escape
 from rich.table import Table
 
 from components.interface import (
+    BASE_DIR,
     COLOR_DIM,
     COLOR_HOT,
     COLOR_OK,
@@ -28,6 +31,9 @@ from components.interface import (
     print_error,
     SYM,
 )
+
+# Сюда пишутся номера последнего заказа, отсюда их читает скрипт
+NUMBERS_PATH = BASE_DIR / "data" / "numbers.json"
 
 ERRORS = {
     401: "неверный логин или пароль",
@@ -110,6 +116,63 @@ class NumbersClient:
     def sms(self, order_id: object) -> dict:
         return self._request("GET", f"/api/orders/{order_id}/sms")
 
+
+# ---------- сохранение номеров в JSON ----------
+
+def save_numbers(
+    order_id: object,
+    service: str,
+    country: int,
+    items: list,
+    ttl_minutes: int = 20,
+    path: Path = NUMBERS_PATH,
+) -> Path:
+    """Пишет номера заказа в JSON (перезаписывает прошлый файл).
+
+    Сначала пишем во временный файл и переименовываем, чтобы файл
+    никогда не остался записанным наполовину. Кидает OSError.
+    """
+    received_at = int(time.time())
+    phones = [str(item.get("phone", "")).strip() for item in items if item.get("phone")]
+    payload = {
+        "order_id": str(order_id),
+        "service": service,
+        "country": country,
+        "received_at": received_at,
+        "expires_at": received_at + int(ttl_minutes) * 60,
+        "numbers": phones,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def load_numbers(only_active: bool = True, path: Path = NUMBERS_PATH) -> Optional[Dict[str, object]]:
+    """Читает сохранённые номера. Для скрипта.
+
+    Возвращает словарь из файла или None, если файла нет или он битый.
+    only_active=True — у просроченных номеров список "numbers" будет пустым.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or not isinstance(data.get("numbers"), list):
+            return None
+    except (OSError, ValueError):
+        return None
+    if only_active and time.time() >= float(data.get("expires_at") or 0):
+        data["numbers"] = []
+    return data
+
+
+def active_phones(path: Path = NUMBERS_PATH) -> List[str]:
+    """Только номера, у которых ещё не истёк срок. Короткий путь для скрипта."""
+    data = load_numbers(only_active=True, path=path)
+    return [str(phone) for phone in data["numbers"]] if data else []
+
+
+# ---------- ввод и вывод ----------
 
 def _ask(prompt: str, default: str = "") -> str:
     suffix = f" \\[{escape(default)}]" if default else ""
@@ -222,7 +285,8 @@ def order_numbers() -> Optional[bool]:
             print_error(str(result.get("message") or "Выдача не началась."))
             return None
         order_id = result.get("id")
-        note = result.get("note") or f"Номер действует {result.get('number_ttl_minutes', 20)} минут."
+        ttl_minutes = int(result.get("number_ttl_minutes") or 20)
+        note = result.get("note") or f"Номер действует {ttl_minutes} минут."
         console.print(f"[{COLOR_OK}]Заказ {escape(str(order_id))} создан.[/] [{COLOR_DIM}]{escape(str(note))}[/]")
 
         order = _wait_order(client, order_id)
@@ -238,6 +302,11 @@ def order_numbers() -> Optional[bool]:
         numbers = order.get("numbers") or []
         if numbers:
             console.print(_numbers_table(numbers, with_sms=False))
+            try:
+                saved = save_numbers(order_id, service, country, numbers, ttl_minutes)
+                console.print(f"[{COLOR_OK}]Номера сохранены:[/] [{COLOR_DIM}]{escape(str(saved))}[/]")
+            except OSError as exc:
+                print_error(f"Не удалось сохранить номера: {exc}")
         else:
             return None
 

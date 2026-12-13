@@ -18,6 +18,9 @@ def run_script() -> Optional[bool]:
     """Запуск получения номеров через unified скрипт."""
     try:
         fetch_numbers()
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return None
     except Exception as exc:  # noqa: BLE001
         print(f"Ошибка при выполнении скрипта: {exc}")
         return None

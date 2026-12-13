@@ -157,6 +157,7 @@ from components.interface import (  # noqa: E402
     COLOR_SOFT,
     COLOR_TEXT,
     NOT_IMPLEMENTED_MSG,
+    ExtraBlock,
     SYM,
     MenuItem,
     console,
@@ -167,6 +168,7 @@ from components.interface import (  # noqa: E402
 from components.pairs import show_current_pairs  # noqa: E402
 from components.numbers import order_numbers  # noqa: E402
 from components.proxy import connect_proxy  # noqa: E402
+from components.script import run_script  # noqa: E402
 
 
 def check_environment() -> None:
@@ -203,9 +205,16 @@ def build_menu() -> List[MenuItem]:
     ]
 
 
+def build_blocks() -> List[ExtraBlock]:
+    """Кнопки-блоки справа от меню (не пункты меню). Пока отображается первый."""
+    return [
+        ExtraBlock("s", "Запуск", run_script),
+    ]
+
+
 def main() -> None:
     check_environment()
-    run(build_menu())
+    run(build_menu(), build_blocks())
 
 
 if __name__ == "__main__":

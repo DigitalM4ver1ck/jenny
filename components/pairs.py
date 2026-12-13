@@ -15,6 +15,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
+from components.service_scripts import TEMPLATE_LIMIT, create_templates
 from components.interface import (
     COLOR_BG,
     COLOR_SOFT,
@@ -257,11 +258,32 @@ def sort_pairs(pairs: List[Pair], mode: str) -> List[Pair]:
     return sorted(pairs, key=lambda p: (-p.avg, -p.last))
 
 
-def choose_pair(shown: List[Pair], sort_key: str) -> Union[str, bool, None]:
+RESET = "reset"  # choose_pair вернул это, если выбор сброшен: остаёмся в таблице
+
+
+def make_templates(ordered: List[Pair]) -> None:
+    """Пункт «создать шаблон»: scripts/<сервис>/ для первых 15 разных сервисов, только если папки нет."""
+    try:
+        created, existed = create_templates(ordered, TEMPLATE_LIMIT)
+    except OSError as exc:
+        console.print(f"[bold {COLOR_ERR}]{SYM['error']}[/] [{COLOR_TEXT}]Не удалось создать шаблоны: {escape(str(exc))}[/]")
+        return
+    if created:
+        console.print(
+            f"[bold {COLOR_OK}]Созданы шаблоны ({len(created)}):[/] [{COLOR_TEXT}]{escape(', '.join(created))}[/]"
+        )
+    else:
+        console.print(f"[{COLOR_TEXT}]Новых шаблонов нет — все папки уже созданы.[/]")
+    if existed:
+        console.print(f"[{COLOR_DIM}]Уже были ({len(existed)}): {escape(', '.join(existed))}[/]")
+
+
+def choose_pair(shown: List[Pair], sort_key: str, ordered: Optional[List[Pair]] = None) -> Union[str, bool, None]:
     """Выбор связки из таблицы, запись в config.json (раздел selected).
 
-    Команды: d — по доставке, r — по награде, 0 — сбросить выбор.
+    Команды: d — по доставке, r — по награде, 0 — сбросить выбор, t — создать шаблоны скриптов.
     Возвращает "delivery"/"reward", если сменили сортировку;
+    RESET — выбор сброшен (остаёмся в таблице, чтобы сразу выбрать новую связку);
     False — паузу не делаем, None — делаем.
     """
     down = SYM["down"]
@@ -270,7 +292,7 @@ def choose_pair(shown: List[Pair], sort_key: str) -> Union[str, bool, None]:
     sep = f" {SYM['sep']} "
     console.print()
     console.print(
-        Align.center(Text(sep.join([by_delivery, by_reward, "0 — сбросить выбор", "Enter — назад"]), style=COLOR_DIM))
+        Align.center(Text(sep.join([by_delivery, by_reward, "0 — сбросить выбор", f"t — создать шаблон (первые {TEMPLATE_LIMIT} сервисов)", "Enter — назад"]), style=COLOR_DIM))
     )
     prompt = (
         f"[bold {COLOR_HOT}]{SYM['prompt']}[/] [{COLOR_SOFT}]Номер связки для записи в конфиг:[/] "
@@ -284,6 +306,10 @@ def choose_pair(shown: List[Pair], sort_key: str) -> Union[str, bool, None]:
         if raw == "":
             return False
 
+        if raw.lower() == "t":
+            make_templates(ordered if ordered is not None else shown)
+            continue
+
         if raw.lower() in ("d", "r"):
             target = "delivery" if raw.lower() == "d" else "reward"
             if target == sort_key:
@@ -296,6 +322,7 @@ def choose_pair(shown: List[Pair], sort_key: str) -> Union[str, bool, None]:
                 ("selected", "service"): "",
                 ("selected", "country"): "",
                 ("selected", "country_name"): "",
+                ("selected", "operator"): "",
             }
             done = f"[{COLOR_TEXT}]Выбор сброшен.[/]"
         elif raw.isdigit() and 1 <= int(raw) <= len(shown):
@@ -304,16 +331,18 @@ def choose_pair(shown: List[Pair], sort_key: str) -> Union[str, bool, None]:
                 ("selected", "service"): pair.service_code,
                 ("selected", "country"): pair.country_id,
                 ("selected", "country_name"): pair.country,
+                ("selected", "operator"): pair.operator,
             }
             done = (
                 f"[bold {COLOR_OK}]Записано в {CONFIG_PATH.name}:[/] "
                 f"[{COLOR_TEXT}]сервис [bold]{escape(pair.service_code)}[/] ({escape(pair.service)}), "
-                f"страна [bold]{escape(pair.country_id)}[/] ({escape(pair.country)})[/]"
+                f"страна [bold]{escape(pair.country_id)}[/] ({escape(pair.country)}), "
+                f"оператор [bold]{escape(pair.operator)}[/][/]"
             )
         else:
             console.print(
                 f"[bold {COLOR_ERR}]{SYM['error']}[/] [{COLOR_TEXT}]Введите число от 1 до {len(shown)}, "
-                f"d, r, 0 или Enter.[/]"
+                f"d, r, t, 0 или Enter.[/]"
             )
             continue
 
@@ -324,7 +353,7 @@ def choose_pair(shown: List[Pair], sort_key: str) -> Union[str, bool, None]:
             return None
         console.print(done)
 
-        return None
+        return RESET if raw == "0" else None
 
 
 def print_summary(cfg: Dict[str, Dict[str, object]], pairs: List[Pair], meta: dict) -> None:
@@ -401,6 +430,7 @@ def print_pairs_table(cfg: Dict[str, Dict[str, object]], ordered: List[Pair], so
             bool(selected["service"])
             and pair.service_code == selected["service"]
             and pair.country_id == selected["country"]
+            and (not selected["operator"] or pair.operator == selected["operator"])
         )
         cells: List[object] = [
             str(number),
@@ -472,8 +502,18 @@ def show_current_pairs() -> Optional[bool]:
 
     sort_key = str(cfg["display"]["sort"])
     while True:
-        shown = print_pairs_table(cfg, sort_pairs(pairs, sort_key), sort_key)
-        result = choose_pair(shown, sort_key)
+        ordered = sort_pairs(pairs, sort_key)
+        shown = print_pairs_table(cfg, ordered, sort_key)
+        result = choose_pair(shown, sort_key, ordered)
+        if result == RESET:
+            # выбор сброшен: перечитываем конфиг и перерисовываем таблицу без повторного запроса к панели
+            cfg, _ = load_config()
+            cfg["display"]["sort"] = sort_key
+            clear_screen()
+            print_summary(cfg, pairs, meta)
+            console.print(f"[{COLOR_TEXT}]Выбор сброшен. Выберите новую связку.[/]")
+            console.print()
+            continue
         if not isinstance(result, str):
             return result
 

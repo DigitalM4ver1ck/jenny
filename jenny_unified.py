@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import base64
+import getpass
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -25,6 +27,9 @@ from rich.table import Table
 from rich.panel import Panel
 from rich.align import Align
 from rich import box
+
+from components.service_scripts import ask_service, run_service_scripts
+from components.sms import SmsSession
 
 # --- Конфигурация и Константы ---
 
@@ -65,6 +70,7 @@ CONFIG_SPEC = {
     ("selected", "service"): "str",
     ("selected", "country"): "str",
     ("selected", "country_name"): "str",
+    ("selected", "operator"): "str",
     ("display", "max_rows"): "int",
     ("display", "sort"): "str",
     ("numbers", "url"): "str",
@@ -88,6 +94,7 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "service": "",
         "country": "",
         "country_name": "",
+        "operator": "",
     },
     "display": {
         "max_rows": 25,
@@ -229,8 +236,12 @@ class NumbersClient:
     def me(self) -> dict:
         return self._request("GET", "/api/me")
 
-    def create_order(self, service: str, country: int, count: int, threads: int = 20) -> dict:
-        body = {"service": service, "country": country, "count": count, "threads": threads}
+    def create_order(
+        self, service: str, country: int, count: int, threads: int = 20, operator: str = ""
+    ) -> dict:
+        body: Dict[str, Any] = {"service": service, "country": country, "count": count, "threads": threads}
+        if operator:
+            body["operator"] = operator
         return self._request("POST", "/api/orders", body)
 
     def order(self, order_id: object) -> dict:
@@ -241,134 +252,255 @@ class NumbersClient:
 
 # --- Логика получения номеров ---
 
+STATUS_TEXT = {
+    "running": "идёт выдача",
+    "done": "получены все номера",
+    "partial": "получена часть номеров",
+    "error": "номера не получены",
+    "no_stock": "нет в наличии",
+    "interrupted": "сервис перезапускался во время выдачи",
+}
+
+WAIT_LIMIT_SECONDS = 600  # дольше ждать выдачу не имеет смысла
+
+
+def ask(prompt: str) -> str:
+    """Строка ввода в фирменных цветах. Обычный input() разметку rich не понимает."""
+    return console.input(f"[bold {COLOR_HOT}]{SYM['prompt']}[/] [{COLOR_SOFT}]{prompt}:[/] ").strip()
+
+
+def ask_count(default: int) -> Optional[int]:
+    """Спрашивает количество номеров. Enter — значение из конфига."""
+    while True:
+        raw = console.input(
+            f"[bold {COLOR_HOT}]{SYM['prompt']}[/] [{COLOR_SOFT}]Количество "
+            f"[{COLOR_DIM}](1–500, Enter = {default})[/]:[/] "
+        ).strip()
+        if not raw:
+            return default
+        if raw.isdigit() and 1 <= int(raw) <= 500:
+            return int(raw)
+        print_error("Нужно целое число от 1 до 500.")
+
+
+def ask_country(default: str = "", default_name: str = "") -> str:
+    """Страна: числовой ID. Enter — значение из конфига (selected.country)."""
+    if default:
+        shown = f"{default} ({default_name})" if default_name else default
+        hint = f"Enter = {shown}"
+    else:
+        hint = "ID из колонки «ID» в таблице связок"
+    while True:
+        raw = console.input(
+            f"[bold {COLOR_HOT}]{SYM['prompt']}[/] [{COLOR_SOFT}]Страна [{COLOR_DIM}]({escape(hint)})[/]:[/] "
+        ).strip()
+        if not raw:
+            if default:
+                return default
+            print_error("Укажите ID страны.")
+            continue
+        if raw.isdigit():
+            return raw
+        print_error("Нужен числовой ID страны, как в колонке «ID» таблицы связок.")
+
+
+_OPERATOR_RE = re.compile(r"^\d+(,\d+)*$")
+
+
+def normalize_operator(raw: str) -> Optional[str]:
+    """ID оператора, несколько через запятую («1,3»), либо any. Пусто/any -> "" (любой).
+
+    None, если формат неверный.
+    """
+    value = raw.replace(" ", "").strip(",").lower()
+    if value in ("", "any", "-"):
+        return ""
+    return value if _OPERATOR_RE.match(value) else None
+
+
+def ask_operator(default: str = "") -> str:
+    """Оператор. Enter — значение из конфига (selected.operator).
+
+    Можно несколько через запятую (1,3); «any» или «-» — любой оператор.
+    """
+    if default:
+        hint = f"Enter = {default}; несколько: 1,3; any — любой"
+    else:
+        hint = "Enter = любой; несколько: 1,3"
+    while True:
+        raw = console.input(
+            f"[bold {COLOR_HOT}]{SYM['prompt']}[/] [{COLOR_SOFT}]Оператор [{COLOR_DIM}]({escape(hint)})[/]:[/] "
+        ).strip()
+        if not raw:
+            return normalize_operator(default) or ""
+        value = normalize_operator(raw)
+        if value is not None:
+            return value
+        print_error("Оператор: ID (1), несколько через запятую (1,3) или any.")
+
+
+def ask_password(prompt: str = "Пароль") -> str:
+    """Пароль без эха. Приглашение рисуем через rich, getpass получает пустую строку."""
+    console.print(f"[bold {COLOR_HOT}]{SYM['prompt']}[/] [{COLOR_SOFT}]{prompt}:[/] ", end="")
+    return getpass.getpass("")
+
+
+def wait_order(client: "NumbersClient", order_id: object) -> dict:
+    """Ждёт, пока заказ перестанет быть running. Есть лимит по времени."""
+    deadline = time.monotonic() + WAIT_LIMIT_SECONDS
+    with console.status(f"[{COLOR_SOFT}]Идёт выдача номеров…[/]", spinner="dots", spinner_style=COLOR_HOT):
+        while True:
+            order = client.order(order_id)
+            if str(order.get("status")) != "running":
+                return order
+            if time.monotonic() > deadline:
+                raise NumbersError("выдача идёт слишком долго, проверьте заказ позже")
+            time.sleep(1)
+
+
 def fetch_numbers() -> None:
     """Основная функция получения номеров."""
     cfg, warnings = load_config()
-    
+
     for warning in warnings:
         print_error(warning)
 
     numbers_cfg: Dict[str, Any] = cfg["numbers"]
     selected_cfg: Dict[str, Any] = cfg["selected"]
 
-    # 1. Чтение параметров конфигурации
+    # 1. Параметры из конфигурации
     service_code = str(selected_cfg.get("service", "")).strip()
     country_id_str = str(selected_cfg.get("country", "")).strip()
-    
-    # Если в selected пусто, пробуем взять из filters или defaults
-    if not service_code:
-        service_code = str(cfg["filters"]["services"][0]) if cfg["filters"]["services"] else ""
-    
-    if not country_id_str:
-        country_id_str = str(cfg["filters"]["countries"][0]) if cfg["filters"]["countries"] else ""
+    country_name = str(selected_cfg.get("country_name", "")).strip()
+    operator = str(selected_cfg.get("operator", "")).strip()
 
-    # Парсинг ID страны
+    # Если в selected пусто, пробуем взять из filters
+    if not service_code and cfg["filters"]["services"]:
+        service_code = str(cfg["filters"]["services"][0]).strip()
+    if not country_id_str and cfg["filters"]["countries"]:
+        country_id_str = str(cfg["filters"]["countries"][0]).strip()
+
+    # Связка при запуске: сервис -> страна -> оператор.
+    # В каждом вопросе Enter берёт значение из config.json (раздел selected), можно ввести своё.
     try:
-        country_id = int(country_id_str) if country_id_str.isdigit() else 0
-    except ValueError:
-        country_id = 0
-
-    # Получение количества номеров
-    count = int(numbers_cfg.get("count", 10))
-    
-    # Авторизация
-    login = input(f"[bold {COLOR_HOT}]{SYM['prompt']}[/] [{COLOR_SOFT}]Логин:[/] ").strip()
-    if not login:
-        print_error("Логин не указан.")
+        service_code = ask_service(console, service_code) or ""
+        if not service_code:
+            print_error("Не выбран сервис. Создайте папку scripts/<сервис> или заполните selected.service в config.json.")
+            return
+        country_id_str = ask_country(country_id_str, country_name)
+        operator = ask_operator(operator)
+    except (KeyboardInterrupt, EOFError):
+        console.print()
         return
 
-    import getpass
-    password = getpass.getpass("❯ Пароль: ")
-    
-    if not login or not password:
-        print_error("Логин или пароль не введены.")
+    country_id = int(country_id_str)
+    default_count = int(numbers_cfg.get("count", 10))
+
+    # 2. Авторизация
+    try:
+        login = ask("Логин")
+        if not login:
+            print_error("Логин не указан.")
+            return
+        password = ask_password()
+    except (KeyboardInterrupt, EOFError):
+        console.print()
+        return
+
+    if not password:
+        print_error("Пароль не введён.")
         return
 
     client = NumbersClient(str(numbers_cfg["url"]), login, password, int(numbers_cfg["timeout"]))
 
     try:
         with console.status(f"[{COLOR_SOFT}]Проверка доступа…[/]", spinner="dots", spinner_style=COLOR_HOT):
-            me = client.me()
+            client.me()
         print_ok("Вход выполнен.")
-    except NumbersError as exc:
-        print_error(f"Ошибка авторизации: {exc}")
-        return
 
-    # Формирование запроса
-    print(f"[{COLOR_DIM}]Сервис:[/] [{COLOR_TEXT}]{escape(service_code)}[/]")
-    print(f"[{COLOR_DIM}]Страна:[/] [{COLOR_TEXT}]{escape(str(country_id))}[/]")
-    print(f"[{COLOR_DIM}]Количество:[/] [{COLOR_TEXT}]{count}[/]")
+        # 3. Запрос
+        count = ask_count(default_count)
+        if count is None:
+            return
+        console.print(f"[{COLOR_DIM}]Сервис:[/] [{COLOR_TEXT}]{escape(service_code)}[/]")
+        console.print(f"[{COLOR_DIM}]Страна:[/] [{COLOR_TEXT}]{country_id}[/]")
+        console.print(f"[{COLOR_DIM}]Оператор:[/] [{COLOR_TEXT}]{escape(operator) if operator else 'любой'}[/]")
+        console.print(f"[{COLOR_DIM}]Количество:[/] [{COLOR_TEXT}]{count}[/]")
 
-    try:
-        result = client.create_order(service_code, country_id, count, threads=min(20, count))
-    except NumbersError as exc:
-        print_error(f"Ошибка создания заказа: {exc}")
-        return
-
-    if not result.get("started"):
-        print_error(str(result.get("message") or "Выдача не началась."))
-        return
-
-    order_id = result.get("id")
-    ttl_minutes = int(result.get("number_ttl_minutes") or 20)
-    note = result.get("note") or f"Номер действует {ttl_minutes} минут."
-    
-    print_ok(f"Заказ {order_id} создан.")
-    print(f"[{COLOR_DIM}]{note}[/]")
-
-    # Ожидание выдачи
-    print(f"[{COLOR_SOFT}]Идёт выдача номеров…[/]")
-    while True:
-        try:
-            order = client.order(order_id)
-        except NumbersError as exc:
-            print_error(f"Ошибка проверки статуса: {exc}")
+        result = client.create_order(
+            service_code, country_id, count, threads=min(20, count), operator=operator
+        )
+        if not result.get("started"):
+            print_error(str(result.get("message") or "Выдача не началась."))
             return
 
-        status = str(order.get("status"))
-        if status != "running":
-            break
-        time.sleep(1)
+        order_id = result.get("id")
+        ttl_minutes = int(result.get("number_ttl_minutes") or 20)
+        note = result.get("note") or f"Номер действует {ttl_minutes} минут."
 
-    # Обработка результата
-    status_text_map = {
-        "running": "идёт выдача",
-        "done": "получены все номера",
-        "partial": "получена часть номеров",
-        "error": "номера не получены",
-        "no_stock": "нет в наличии",
-        "interrupted": "сервис перезапускался во время выдачи",
-    }
-    status_text = status_text_map.get(status, status)
-    
+        print_ok(f"Заказ {order_id} создан.")
+        console.print(f"[{COLOR_DIM}]{escape(str(note))}[/]")
+
+        # 4. Ожидание выдачи
+        order = wait_order(client, order_id)
+    except NumbersError as exc:
+        print_error(f"Ошибка API: {exc}")
+        return
+    except KeyboardInterrupt:
+        console.print(f"\n[{COLOR_DIM}]Прервано.[/]")
+        return
+
+    # 5. Результат
+    status = str(order.get("status"))
+    status_text = STATUS_TEXT.get(status, status)
     received_count = order.get("received", 0)
     requested_count = order.get("requested", count)
-    
-    print(f"[bold {COLOR_SOFT}]Статус:[/] [{COLOR_TEXT}]{status_text}[/] [{COLOR_DIM}]получено {received_count} из {requested_count}[/]")
-    
+
+    console.print(
+        f"[bold {COLOR_SOFT}]Статус:[/] [{COLOR_TEXT}]{escape(status_text)}[/] "
+        f"[{COLOR_DIM}]получено {received_count} из {requested_count}[/]"
+    )
+
     if order.get("message"):
-        print(f"[{COLOR_DIM}]{order['message']}[/]")
-        
+        console.print(f"[{COLOR_DIM}]{escape(str(order['message']))}[/]")
+
     if order.get("unconfirmed"):
         print_error(f"Выдача не подтверждена для {order['unconfirmed']} номеров.")
 
     numbers = order.get("numbers") or []
-    
     if not numbers:
         print_error("Номера не получены.")
         return
 
-    # Вывод таблицы
     table = Table(box=box.SIMPLE_HEAD, header_style=f"bold {COLOR_HOT}", border_style=COLOR_DIM)
     table.add_column("#", justify="right", style=COLOR_DIM)
     table.add_column("Номер", style=COLOR_TEXT)
-    
+
     for index, item in enumerate(numbers, start=1):
-        phone = str(item.get("phone", "")).strip()
+        phone = str(item.get("phone", "") if isinstance(item, dict) else item).strip()
         table.add_row(str(index), escape(phone))
-        
+
     console.print(table)
     print_ok(f"Получено {len(numbers)} номеров.")
+
+    # 6. Скрипты выбранного сервиса (scripts/<код сервиса>/*.py)
+    phones = [str(item.get("phone", "") if isinstance(item, dict) else item).strip() for item in numbers]
+    phones = [p for p in phones if p]
+    # Скрипт получает и номера, и доступ к SMS на них (session.sms(), session.watch(), ...)
+    session = SmsSession(
+        phones,
+        lambda: client.sms(order_id),
+        order_id=order_id,
+        service=service_code,
+        country=country_id,
+        operator=operator,
+        expires_at=time.time() + ttl_minutes * 60,
+    )
+    try:
+        run_service_scripts(console, service_code, phones, session)
+    except (KeyboardInterrupt, EOFError):
+        console.print()
+
 
 def main() -> None:
     fetch_numbers()

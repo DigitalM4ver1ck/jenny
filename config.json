@@ -16,12 +16,14 @@
     "sort": "reward"
   },
   "selected": {
-    "service": "wb",
-    "country": "1",
-    "country_name": "Ukraine"
+    "service": "",
+    "country": "",
+    "country_name": "",
+    "operator": ""
   },
   "numbers": {
     "url": "https://number-4xqv.onrender.com",
-    "timeout": 60
+    "timeout": 60,
+    "count": 10
   }
 }
